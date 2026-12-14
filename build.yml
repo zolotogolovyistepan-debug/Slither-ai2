@@ -1,0 +1,938 @@
+name: Build APK
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Write the Slither AI project files
+        run: |
+          mkdir -p app app/src/main app/src/main/java/com/example/slitherai app/src/main/res/values app/src/main/res/xml
+          cat > settings.gradle.kts <<'END_OF_FILE'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "SlitherAI"
+          include(":app")
+          END_OF_FILE
+          cat > build.gradle.kts <<'END_OF_FILE'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          END_OF_FILE
+          cat > gradle.properties <<'END_OF_FILE'
+          org.gradle.jvmargs=-Xmx2g
+          android.nonTransitiveRClass=true
+          END_OF_FILE
+          cat > app/build.gradle.kts <<'END_OF_FILE'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.example.slitherai"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.example.slitherai"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          END_OF_FILE
+          cat > app/src/main/AndroidManifest.xml <<'END_OF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+              <queries>
+                  <package android:name="air.com.hypah.io.slither" />
+              </queries>
+
+              <application
+                  android:label="Slither AI"
+                  android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".BotService"
+                      android:exported="false"
+                      android:foregroundServiceType="mediaProjection" />
+
+                  <service
+                      android:name=".BotAccessibilityService"
+                      android:exported="true"
+                      android:label="Slither AI steering"
+                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.accessibilityservice.AccessibilityService" />
+                      </intent-filter>
+                      <meta-data
+                          android:name="android.accessibilityservice"
+                          android:resource="@xml/accessibility_service_config" />
+                  </service>
+              </application>
+          </manifest>
+          END_OF_FILE
+          cat > app/src/main/res/xml/accessibility_service_config.xml <<'END_OF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityEventTypes="typeWindowStateChanged"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:canPerformGestures="true"
+              android:description="@string/a11y_desc"
+              android:notificationTimeout="100" />
+          END_OF_FILE
+          cat > app/src/main/res/values/strings.xml <<'END_OF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string name="a11y_desc">Lets Slither AI drag a finger on the screen to steer the snake. It does not read any screen content.</string>
+          </resources>
+          END_OF_FILE
+          cat > app/src/main/java/com/example/slitherai/Prefs.kt <<'END_OF_FILE'
+          package com.example.slitherai
+
+          import android.content.Context
+
+          object Prefs {
+              private fun sp(c: Context) = c.getSharedPreferences("slither_ai", Context.MODE_PRIVATE)
+
+              fun caution(c: Context): Int = sp(c).getInt("caution", 60)
+              fun setCaution(c: Context, v: Int) = sp(c).edit().putInt("caution", v).apply()
+
+              fun sensitivity(c: Context): Int = sp(c).getInt("sens", 50)
+              fun setSensitivity(c: Context, v: Int) = sp(c).edit().putInt("sens", v).apply()
+          }
+          END_OF_FILE
+          cat > app/src/main/java/com/example/slitherai/BotAccessibilityService.kt <<'END_OF_FILE'
+          package com.example.slitherai
+
+          import android.accessibilityservice.AccessibilityService
+          import android.accessibilityservice.GestureDescription
+          import android.content.Intent
+          import android.graphics.Path
+          import android.os.Handler
+          import android.os.Looper
+          import android.view.accessibility.AccessibilityEvent
+
+          /**
+           * Holds one finger down and keeps dragging it toward the latest target,
+           * by chaining short continued strokes (API 26+). No root needed.
+           */
+          class BotAccessibilityService : AccessibilityService() {
+
+              companion object {
+                  @Volatile var instance: BotAccessibilityService? = null
+                  private const val STEP_MS = 60L
+              }
+
+              private val main = Handler(Looper.getMainLooper())
+              private var stroke: GestureDescription.StrokeDescription? = null
+              private var inFlight = false
+              private var wanted = false
+              private var lastX = 0f
+              private var lastY = 0f
+              private var startX = 0f
+              private var startY = 0f
+              private var targetX = 0f
+              private var targetY = 0f
+
+              override fun onServiceConnected() {
+                  instance = this
+              }
+
+              override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
+
+              override fun onInterrupt() {
+                  reset()
+              }
+
+              override fun onUnbind(intent: Intent?): Boolean {
+                  instance = null
+                  reset()
+                  return super.onUnbind(intent)
+              }
+
+              private fun reset() {
+                  wanted = false
+                  stroke = null
+                  inFlight = false
+              }
+
+              /** Finger goes down at (ax, ay) and is dragged toward (tx, ty). Call as often as you like. */
+              fun steer(ax: Float, ay: Float, tx: Float, ty: Float) {
+                  main.post {
+                      startX = ax; startY = ay
+                      targetX = tx; targetY = ty
+                      wanted = true
+                      if (!inFlight) dispatchNext()
+                  }
+              }
+
+              /** Lift the finger. */
+              fun release() {
+                  main.post {
+                      wanted = false
+                      if (!inFlight && stroke != null) dispatchNext()
+                  }
+              }
+
+              private fun dispatchNext() {
+                  val prev = stroke
+                  val path = Path()
+                  val next: GestureDescription.StrokeDescription
+                  var finishing = false
+
+                  if (prev == null) {
+                      if (!wanted) return
+                      path.moveTo(startX, startY)
+                      path.lineTo(targetX, targetY)
+                      next = GestureDescription.StrokeDescription(path, 0, STEP_MS, true)
+                      lastX = targetX; lastY = targetY
+                  } else if (wanted) {
+                      path.moveTo(lastX, lastY)
+                      if (targetX != lastX || targetY != lastY) path.lineTo(targetX, targetY)
+                      next = prev.continueStroke(path, 0, STEP_MS, true)
+                      lastX = targetX; lastY = targetY
+                  } else {
+                      path.moveTo(lastX, lastY)
+                      next = prev.continueStroke(path, 0, 1, false)
+                      finishing = true
+                  }
+
+                  stroke = if (finishing) null else next
+                  inFlight = true
+
+                  val ok = dispatchGesture(
+                      GestureDescription.Builder().addStroke(next).build(),
+                      object : AccessibilityService.GestureResultCallback() {
+                          override fun onCompleted(gestureDescription: GestureDescription?) {
+                              inFlight = false
+                              if (wanted || stroke != null) dispatchNext()
+                          }
+
+                          override fun onCancelled(gestureDescription: GestureDescription?) {
+                              inFlight = false
+                              stroke = null
+                              if (wanted) main.postDelayed({ if (!inFlight && wanted) dispatchNext() }, 40)
+                          }
+                      },
+                      main
+                  )
+                  if (!ok) {
+                      inFlight = false
+                      stroke = null
+                  }
+              }
+          }
+          END_OF_FILE
+          cat > app/src/main/java/com/example/slitherai/Brain.kt <<'END_OF_FILE'
+          package com.example.slitherai
+
+          import kotlin.math.PI
+          import kotlin.math.atan2
+          import kotlin.math.cos
+          import kotlin.math.hypot
+          import kotlin.math.max
+          import kotlin.math.min
+          import kotlin.math.sin
+          import kotlin.math.sqrt
+          import kotlin.random.Random
+
+          /**
+           * Tiny vision + steering brain for Slither.io.
+           * Your snake is always at the screen centre. Bright saturated blobs are either
+           * food (small) or other snakes (big). Dark-red pixels are treated as the map border.
+           */
+          class Brain(private val w: Int, private val h: Int) {
+
+              class Config(val caution: Float, val sensitivity: Float)
+              class Decision(val dx: Float, val dy: Float)
+
+              private class Comp {
+                  var area = 0
+                  var sumX = 0L
+                  var sumY = 0L
+                  var minX = Int.MAX_VALUE
+                  var minY = Int.MAX_VALUE
+                  var maxX = -1
+                  var maxY = -1
+                  var own = false
+              }
+
+              private val n = w * h
+              private val mask = BooleanArray(n)
+              private val wall = BooleanArray(n)
+              private val label = IntArray(n)
+              private val stack = IntArray(n)
+              private val comps = ArrayList<Comp>()
+              private var heading = 0f
+
+              private val twoPi = (2 * PI).toFloat()
+              private val pi = PI.toFloat()
+
+              /** Parts of the screen that are game HUD (or our own bubble), not the arena. */
+              private fun ignored(fx: Float, fy: Float): Boolean =
+                  (fx > 0.78f && fy < 0.40f) ||          // leaderboard
+                  (fx > 0.84f && fy > 0.60f) ||          // minimap
+                  (fx < 0.25f && fy > 0.82f) ||          // own score
+                  (fx < 0.08f && fy > 0.25f && fy < 0.75f) // our control bubble
+
+              private fun buildMasks(px: ByteArray, stride: Int, cfg: Config) {
+                  val minBright = (150 - 90 * cfg.sensitivity).toInt()
+                  for (y in 0 until h) {
+                      val fy = y / h.toFloat()
+                      var i = y * stride
+                      for (x in 0 until w) {
+                          val r = px[i].toInt() and 0xFF
+                          val g = px[i + 1].toInt() and 0xFF
+                          val b = px[i + 2].toInt() and 0xFF
+                          i += 4
+                          val p = y * w + x
+                          mask[p] = false
+                          wall[p] = false
+                          if (ignored(x / w.toFloat(), fy)) continue
+                          if (r in 60..170 && g * 3 < r && b * 3 < r) {
+                              wall[p] = true
+                              continue
+                          }
+                          val mx = max(r, max(g, b))
+                          val mn = min(r, min(g, b))
+                          if (mx >= minBright && (mx - mn >= 35 || mx >= 215)) mask[p] = true
+                      }
+                  }
+              }
+
+              private fun nearEnemy(x: Int, y: Int, m: Int, kind: IntArray): Boolean {
+                  val x0 = max(0, x - m)
+                  val x1 = min(w - 1, x + m)
+                  var yy = max(0, y - m)
+                  val y1 = min(h - 1, y + m)
+                  while (yy <= y1) {
+                      var xx = x0
+                      while (xx <= x1) {
+                          val l = label[yy * w + xx]
+                          if (l != 0 && kind[l] == 2) return true
+                          xx += 2
+                      }
+                      yy += 2
+                  }
+                  return false
+              }
+
+              fun decide(px: ByteArray, stride: Int, cfg: Config): Decision {
+                  val cx = w / 2f
+                  val cy = h / 2f
+                  java.util.Arrays.fill(label, 0)
+                  buildMasks(px, stride, cfg)
+
+                  // ---- connected components -------------------------------------------------
+                  comps.clear()
+                  val ownR = 0.07f * h
+                  val ownR2 = ownR * ownR
+                  for (start in 0 until n) {
+                      if (!mask[start] || label[start] != 0) continue
+                      val id = comps.size + 1
+                      val c = Comp()
+                      var sp = 0
+                      stack[sp++] = start
+                      label[start] = id
+                      while (sp > 0) {
+                          val p = stack[--sp]
+                          val x = p % w
+                          val y = p / w
+                          c.area++
+                          c.sumX += x
+                          c.sumY += y
+                          if (x < c.minX) c.minX = x
+                          if (x > c.maxX) c.maxX = x
+                          if (y < c.minY) c.minY = y
+                          if (y > c.maxY) c.maxY = y
+                          val ex = x - cx
+                          val ey = y - cy
+                          if (ex * ex + ey * ey <= ownR2) c.own = true
+                          if (x > 0 && mask[p - 1] && label[p - 1] == 0) { label[p - 1] = id; stack[sp++] = p - 1 }
+                          if (x < w - 1 && mask[p + 1] && label[p + 1] == 0) { label[p + 1] = id; stack[sp++] = p + 1 }
+                          if (y > 0 && mask[p - w] && label[p - w] == 0) { label[p - w] = id; stack[sp++] = p - w }
+                          if (y < h - 1 && mask[p + w] && label[p + w] == 0) { label[p + w] = id; stack[sp++] = p + w }
+                      }
+                      comps.add(c)
+                  }
+
+                  // ---- classify: 0 = own/ignored, 1 = food, 2 = enemy -----------------------
+                  val kind = IntArray(comps.size + 1)
+                  val foodMaxArea = max(12, (0.0005f * n).toInt())
+                  val foodMaxDim = max(5, (0.045f * h).toInt())
+                  val foodX = FloatArray(comps.size)
+                  val foodY = FloatArray(comps.size)
+                  val foodA = FloatArray(comps.size)
+                  var nf = 0
+                  for ((idx, c) in comps.withIndex()) {
+                      if (c.own) continue
+                      val dim = max(c.maxX - c.minX, c.maxY - c.minY) + 1
+                      if (c.area <= foodMaxArea && dim <= foodMaxDim) {
+                          if (c.area >= 2) {
+                              kind[idx + 1] = 1
+                              foodX[nf] = c.sumX.toFloat() / c.area
+                              foodY[nf] = c.sumY.toFloat() / c.area
+                              foodA[nf] = c.area.toFloat()
+                              nf++
+                          }
+                      } else {
+                          kind[idx + 1] = 2
+                      }
+                  }
+
+                  // ---- threat: how close is the nearest enemy/border and which way is "away" --
+                  val dangerR = h * (0.30f + 0.35f * cfg.caution)
+                  val panicR = h * (0.10f + 0.10f * cfg.caution)
+                  val dangerR2 = dangerR * dangerR
+                  var rx = 0f
+                  var ry = 0f
+                  var dmin2 = Float.MAX_VALUE
+                  for (y in 0 until h) {
+                      val dy = cy - y
+                      if (dy * dy > dangerR2) continue
+                      for (x in 0 until w) {
+                          val p = y * w + x
+                          if (!(wall[p] || kind[label[p]] == 2)) continue
+                          val dx = cx - x
+                          val d2 = dx * dx + dy * dy
+                          if (d2 > dangerR2) continue
+                          if (d2 < dmin2) dmin2 = d2
+                          val d = sqrt(d2) + 1f
+                          val wgt = 1f / (d * d)
+                          rx += dx / d * wgt
+                          ry += dy / d * wgt
+                      }
+                  }
+                  val dmin = if (dmin2 == Float.MAX_VALUE) Float.MAX_VALUE else sqrt(dmin2)
+                  val t = when {
+                      dmin >= dangerR -> 0f
+                      dmin <= panicR -> 1f
+                      else -> {
+                          val u = (dangerR - dmin) / (dangerR - panicR)
+                          u * u * (3f - 2f * u)
+                      }
+                  }
+                  val rl = hypot(rx, ry)
+                  val rux = if (rl > 0f) rx / rl else 0f
+                  val ruy = if (rl > 0f) ry / rl else 0f
+
+                  // ---- attraction: pick the best food cluster that is not next to an enemy ----
+                  fun dist2(i: Int): Float {
+                      val a = foodX[i] - cx
+                      val b = foodY[i] - cy
+                      return a * a + b * b
+                  }
+                  var idxs = (0 until nf).toList()
+                  if (nf > 200) idxs = idxs.sortedBy { dist2(it) }.take(200)
+                  val clusterR = 0.12f * h
+                  val clusterR2 = clusterR * clusterR
+                  val safeM = max(3, (0.07f * h).toInt())
+                  var best = 0f
+                  var tx = cx
+                  var ty = cy
+                  var found = false
+                  for (i in idxs) {
+                      if (nearEnemy(foodX[i].toInt(), foodY[i].toInt(), safeM, kind)) continue
+                      var dens = 0f
+                      for (j in idxs) {
+                          val a = foodX[i] - foodX[j]
+                          val b = foodY[i] - foodY[j]
+                          if (a * a + b * b <= clusterR2) dens += foodA[j]
+                      }
+                      val score = dens / (1f + sqrt(dist2(i)) / (0.35f * h))
+                      if (score > best) {
+                          best = score; tx = foodX[i]; ty = foodY[i]; found = true
+                      }
+                  }
+                  val ax: Float
+                  val ay: Float
+                  if (found) {
+                      val l = hypot(tx - cx, ty - cy).coerceAtLeast(1f)
+                      ax = (tx - cx) / l
+                      ay = (ty - cy) / l
+                  } else {
+                      val a = heading + (Random.nextFloat() - 0.5f) * 0.3f
+                      ax = cos(a)
+                      ay = sin(a)
+                  }
+
+                  // ---- blend and turn -------------------------------------------------------
+                  var vx = ax * (1f - t) + rux * t * 2f
+                  var vy = ay * (1f - t) + ruy * t * 2f
+                  val len = hypot(vx, vy)
+                  if (len < 1e-4f) { vx = cos(heading); vy = sin(heading) } else { vx /= len; vy /= len }
+
+                  val want = atan2(vy, vx)
+                  var da = want - heading
+                  while (da > pi) da -= twoPi
+                  while (da < -pi) da += twoPi
+                  val maxTurn = if (t > 0.4f) 3.2f else 0.7f
+                  heading += da.coerceIn(-maxTurn, maxTurn)
+
+                  return Decision(cos(heading), sin(heading))
+              }
+          }
+          END_OF_FILE
+          cat > app/src/main/java/com/example/slitherai/BotService.kt <<'END_OF_FILE'
+          package com.example.slitherai
+
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.PendingIntent
+          import android.app.Service
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
+          import android.graphics.Color
+          import android.graphics.PixelFormat
+          import android.graphics.Point
+          import android.graphics.drawable.GradientDrawable
+          import android.graphics.drawable.Icon
+          import android.hardware.display.DisplayManager
+          import android.hardware.display.VirtualDisplay
+          import android.media.ImageReader
+          import android.media.projection.MediaProjection
+          import android.media.projection.MediaProjectionManager
+          import android.os.Build
+          import android.os.Handler
+          import android.os.HandlerThread
+          import android.os.IBinder
+          import android.os.Looper
+          import android.os.SystemClock
+          import android.util.Log
+          import android.view.Display
+          import android.view.Gravity
+          import android.view.View
+          import android.view.WindowManager
+          import android.widget.LinearLayout
+          import android.widget.TextView
+          import android.widget.Toast
+          import kotlin.math.max
+          import kotlin.math.min
+
+          /**
+           * Foreground service: screen capture -> Brain -> finger drag (via accessibility service),
+           * plus a small floating control bubble on the left edge.
+           */
+          class BotService : Service() {
+
+              companion object {
+                  const val ACTION_STOP = "com.example.slitherai.STOP"
+                  const val EXTRA_CODE = "code"
+                  const val EXTRA_DATA = "data"
+                  @Volatile var isRunning = false
+                  private const val CHANNEL = "slither_ai"
+                  private const val LONG_SIDE = 480
+                  private const val FRAME_MS = 70L
+              }
+
+              private lateinit var wm: WindowManager
+              private val ui = Handler(Looper.getMainLooper())
+              private var worker: HandlerThread? = null
+              private var handler: Handler? = null
+              private var projection: MediaProjection? = null
+              private var vDisplay: VirtualDisplay? = null
+              private var reader: ImageReader? = null
+              private var brain: Brain? = null
+              private var bubble: View? = null
+              private var toggle: TextView? = null
+
+              @Volatile private var alive = false
+              @Volatile private var botOn = false
+              private var realW = 0
+              private var realH = 0
+              private var bytes = ByteArray(0)
+              private var frame = 0
+
+              override fun onBind(intent: Intent?): IBinder? = null
+
+              override fun onCreate() {
+                  super.onCreate()
+                  wm = getSystemService(WINDOW_SERVICE) as WindowManager
+              }
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  if (intent?.action == ACTION_STOP) {
+                      stopSelf()
+                      return START_NOT_STICKY
+                  }
+                  if (projection != null) return START_NOT_STICKY
+
+                  startAsForeground()
+
+                  val code = intent?.getIntExtra(EXTRA_CODE, 0) ?: 0
+                  val data = readData(intent)
+                  if (data == null) {
+                      stopSelf()
+                      return START_NOT_STICKY
+                  }
+
+                  val mpm = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                  val proj = mpm.getMediaProjection(code, data)
+                  projection = proj
+                  proj.registerCallback(object : MediaProjection.Callback() {
+                      override fun onStop() {
+                          ui.post { if (alive) stopSelf() }
+                      }
+                  }, ui)
+
+                  worker = HandlerThread("slither-ai").also { it.start() }
+                  handler = Handler(worker!!.looper)
+                  alive = true
+                  isRunning = true
+                  setupCapture()
+                  addBubble()
+                  handler?.post(loop)
+                  return START_NOT_STICKY
+              }
+
+              @Suppress("DEPRECATION")
+              private fun readData(i: Intent?): Intent? =
+                  if (Build.VERSION.SDK_INT >= 33) i?.getParcelableExtra(EXTRA_DATA, Intent::class.java)
+                  else i?.getParcelableExtra(EXTRA_DATA)
+
+              private fun startAsForeground() {
+                  val nm = getSystemService(NotificationManager::class.java)
+                  nm.createNotificationChannel(
+                      NotificationChannel(CHANNEL, "Slither AI", NotificationManager.IMPORTANCE_LOW)
+                  )
+                  val stopPi = PendingIntent.getService(
+                      this, 0,
+                      Intent(this, BotService::class.java).setAction(ACTION_STOP),
+                      PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+                  )
+                  val n = Notification.Builder(this, CHANNEL)
+                      .setContentTitle("Slither AI is running")
+                      .setContentText("Screen capture is on. Tap Stop to end it.")
+                      .setSmallIcon(android.R.drawable.ic_media_play)
+                      .setOngoing(true)
+                      .addAction(
+                          Notification.Action.Builder(
+                              Icon.createWithResource(this, android.R.drawable.ic_menu_close_clear_cancel),
+                              "Stop", stopPi
+                          ).build()
+                      )
+                      .build()
+                  if (Build.VERSION.SDK_INT >= 29) {
+                      startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+                  } else {
+                      startForeground(1, n)
+                  }
+              }
+
+              @Suppress("DEPRECATION")
+              private fun realSize(): Point {
+                  val p = Point()
+                  (getSystemService(DISPLAY_SERVICE) as DisplayManager)
+                      .getDisplay(Display.DEFAULT_DISPLAY).getRealSize(p)
+                  return p
+              }
+
+              /** (Re)creates the low-res mirror of the screen. Called at start and after rotation. */
+              private fun setupCapture() {
+                  val p = realSize()
+                  realW = p.x
+                  realH = p.y
+                  val scale = max(realW, realH) / LONG_SIDE.toFloat()
+                  val capW = max(16, (realW / scale).toInt())
+                  val capH = max(16, (realH / scale).toInt())
+                  val newReader = ImageReader.newInstance(capW, capH, PixelFormat.RGBA_8888, 2)
+                  val old = reader
+                  reader = newReader
+                  val dpi = resources.displayMetrics.densityDpi
+                  val vd = vDisplay
+                  if (vd == null) {
+                      vDisplay = projection!!.createVirtualDisplay(
+                          "slither-ai", capW, capH, dpi,
+                          DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                          newReader.surface, null, null
+                      )
+                  } else {
+                      vd.resize(capW, capH, dpi)
+                      vd.surface = newReader.surface
+                  }
+                  old?.close()
+                  brain = Brain(capW, capH)
+              }
+
+              private val loop = object : Runnable {
+                  override fun run() {
+                      if (!alive) return
+                      val t0 = SystemClock.uptimeMillis()
+                      try {
+                          tick()
+                      } catch (e: Exception) {
+                          Log.e("SlitherAI", "tick failed", e)
+                      }
+                      val dt = SystemClock.uptimeMillis() - t0
+                      handler?.postDelayed(this, max(5L, FRAME_MS - dt))
+                  }
+              }
+
+              private fun tick() {
+                  if (++frame % 20 == 0) {
+                      val p = realSize()
+                      if (p.x != realW || p.y != realH) setupCapture()
+                  }
+                  val r = reader ?: return
+                  val img = r.acquireLatestImage() ?: return
+                  if (!botOn) {
+                      img.close()
+                      return
+                  }
+                  val plane = img.planes[0]
+                  val buf = plane.buffer
+                  val stride = plane.rowStride
+                  val size = buf.remaining()
+                  if (bytes.size < size) bytes = ByteArray(size)
+                  buf.get(bytes, 0, size)
+                  img.close()
+
+                  val b = brain ?: return
+                  val cfg = Brain.Config(
+                      caution = Prefs.caution(this) / 100f,
+                      sensitivity = Prefs.sensitivity(this) / 100f
+                  )
+                  val d = b.decide(bytes, stride, cfg)
+
+                  val svc = BotAccessibilityService.instance ?: return
+                  val ax = realW / 2f
+                  val ay = realH / 2f
+                  val reach = 0.22f * min(realW, realH)
+                  val tx = (ax + d.dx * reach).coerceIn(2f, realW - 2f)
+                  val ty = (ay + d.dy * reach).coerceIn(2f, realH - 2f)
+                  svc.steer(ax, ay, tx, ty)
+              }
+
+              private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+              private fun setBotOn(on: Boolean) {
+                  if (on && BotAccessibilityService.instance == null) {
+                      Toast.makeText(this, "Turn on the Slither AI accessibility service first", Toast.LENGTH_LONG).show()
+                      return
+                  }
+                  botOn = on
+                  toggle?.text = if (on) "⏸" else "▶"
+                  if (!on) BotAccessibilityService.instance?.release()
+              }
+
+              private fun addBubble() {
+                  val box = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      background = GradientDrawable().apply {
+                          cornerRadius = dp(14).toFloat()
+                          setColor(0xB0000000.toInt())
+                      }
+                      setPadding(dp(4), dp(4), dp(4), dp(4))
+                  }
+                  fun btn(label: String, onClick: () -> Unit) = TextView(this).apply {
+                      text = label
+                      textSize = 20f
+                      setTextColor(Color.WHITE)
+                      gravity = Gravity.CENTER
+                      setPadding(dp(12), dp(10), dp(12), dp(10))
+                      setOnClickListener { onClick() }
+                  }
+                  val t = btn("▶") { setBotOn(!botOn) }
+                  toggle = t
+                  box.addView(t)
+                  box.addView(btn("✕") { stopSelf() })
+
+                  val lp = WindowManager.LayoutParams(
+                      WindowManager.LayoutParams.WRAP_CONTENT,
+                      WindowManager.LayoutParams.WRAP_CONTENT,
+                      WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                      PixelFormat.TRANSLUCENT
+                  ).apply { gravity = Gravity.START or Gravity.CENTER_VERTICAL }
+                  wm.addView(box, lp)
+                  bubble = box
+              }
+
+              override fun onDestroy() {
+                  alive = false
+                  isRunning = false
+                  BotAccessibilityService.instance?.release()
+                  handler?.removeCallbacksAndMessages(null)
+                  worker?.quitSafely()
+                  bubble?.let {
+                      try { wm.removeView(it) } catch (e: Exception) { }
+                  }
+                  bubble = null
+                  vDisplay?.release()
+                  reader?.close()
+                  projection?.stop()
+                  super.onDestroy()
+              }
+          }
+          END_OF_FILE
+          cat > app/src/main/java/com/example/slitherai/MainActivity.kt <<'END_OF_FILE'
+          package com.example.slitherai
+
+          import android.Manifest
+          import android.app.Activity
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.media.projection.MediaProjectionManager
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.SeekBar
+          import android.widget.TextView
+          import android.widget.Toast
+
+          class MainActivity : Activity() {
+
+              private val reqCapture = 42
+              private lateinit var status: TextView
+
+              private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  if (Build.VERSION.SDK_INT >= 33 &&
+                      checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+                  ) {
+                      requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
+                  }
+
+                  val col = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(dp(16), dp(24), dp(16), dp(24))
+                  }
+                  fun label(t: String) = TextView(this).apply {
+                      text = t
+                      textSize = 15f
+                      setPadding(0, dp(10), 0, dp(4))
+                  }
+                  fun button(t: String, f: () -> Unit) = Button(this).apply {
+                      text = t
+                      setOnClickListener { f() }
+                  }
+
+                  status = label("")
+                  col.addView(label("Slither AI").apply { textSize = 26f })
+                  col.addView(status)
+                  col.addView(button("1. Allow draw over other apps") {
+                      startActivity(
+                          Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))
+                      )
+                  })
+                  col.addView(button("2. Turn on accessibility (Slither AI steering)") {
+                      startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                  })
+                  col.addView(button("3. Start bot") { startBot() })
+                  col.addView(button("Stop bot") {
+                      startService(Intent(this, BotService::class.java).setAction(BotService.ACTION_STOP))
+                  })
+
+                  col.addView(label("Caution: higher keeps more distance from snakes"))
+                  col.addView(slider(Prefs.caution(this)) { Prefs.setCaution(this, it) })
+                  col.addView(label("Sensitivity: raise if it misses food, lower if it sees ghosts"))
+                  col.addView(slider(Prefs.sensitivity(this)) { Prefs.setSensitivity(this, it) })
+
+                  col.addView(label(
+                      "How to use\n" +
+                      "• Android 13+: if accessibility is greyed out, open Settings > Apps > Slither AI > ⋮ > Allow restricted settings.\n" +
+                      "• Choose \"Entire screen\" in the capture prompt.\n" +
+                      "• In Slither.io start a game, then tap ▶ on the bubble at the left edge. ⏸ pauses, ✕ quits.\n" +
+                      "• Play in landscape."
+                  ))
+                  setContentView(ScrollView(this).apply { addView(col) })
+              }
+
+              private fun slider(value: Int, onChange: (Int) -> Unit) = SeekBar(this).apply {
+                  max = 100
+                  progress = value
+                  setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                      override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
+                          if (fromUser) onChange(p)
+                      }
+                      override fun onStartTrackingTouch(s: SeekBar?) {}
+                      override fun onStopTrackingTouch(s: SeekBar?) {}
+                  })
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  status.text =
+                      (if (Settings.canDrawOverlays(this)) "✅" else "❌") + " Draw over apps\n" +
+                      (if (BotAccessibilityService.instance != null) "✅" else "❌") + " Accessibility steering\n" +
+                      (if (BotService.isRunning) "✅" else "❌") + " Bot running"
+              }
+
+              private fun toast(t: String) = Toast.makeText(this, t, Toast.LENGTH_LONG).show()
+
+              private fun startBot() {
+                  if (!Settings.canDrawOverlays(this)) {
+                      toast("Do step 1 first: allow draw over other apps")
+                      return
+                  }
+                  if (BotAccessibilityService.instance == null) {
+                      toast("Do step 2 first: turn on the accessibility service")
+                      return
+                  }
+                  val mpm = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                  @Suppress("DEPRECATION")
+                  startActivityForResult(mpm.createScreenCaptureIntent(), reqCapture)
+              }
+
+              @Suppress("DEPRECATION")
+              override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+                  super.onActivityResult(requestCode, resultCode, data)
+                  if (requestCode == reqCapture && resultCode == RESULT_OK && data != null) {
+                      val i = Intent(this, BotService::class.java)
+                          .putExtra(BotService.EXTRA_CODE, resultCode)
+                          .putExtra(BotService.EXTRA_DATA, data)
+                      startForegroundService(i)
+                      val game = packageManager.getLaunchIntentForPackage("air.com.hypah.io.slither")
+                      if (game != null) startActivity(game)
+                      else toast("Open Slither.io, start a game, then tap ▶ on the left bubble")
+                  }
+              }
+          }
+          END_OF_FILE
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+      - run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SlitherAI-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
